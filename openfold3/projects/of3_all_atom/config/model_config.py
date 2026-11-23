@@ -45,6 +45,9 @@ n_key = mlc.FieldReference(128, field_type=int)
 
 # Model components
 train_confidence_only = mlc.FieldReference(False, field_type=bool)
+# Train ONLY the template embedder (TemplatePairEmbedderAllAtom + TemplatePairStack),
+# freezing the entire rest of the model. See runner.setup for why this specific split.
+train_template_only = mlc.FieldReference(False, field_type=bool)
 pae_head_enabled = mlc.FieldReference(True, field_type=bool)
 
 eps = mlc.FieldReference(1e-8, field_type=float)
@@ -140,6 +143,7 @@ model_config = mlc.ConfigDict(
             "ckpt_intermediate_steps": ckpt_intermediate_steps,
             "clear_cache_between_steps": False,
             "train_confidence_only": train_confidence_only,
+            "train_template_only": train_template_only,
             "optimizer": {
                 "learning_rate": 1.8e-3,
                 "beta1": 0.9,

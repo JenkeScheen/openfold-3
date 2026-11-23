@@ -42,6 +42,10 @@ from openfold3.core.data.pipelines.featurization.structure import (
 from openfold3.core.data.pipelines.featurization.template import (
     featurize_template_structures_of3,
 )
+from openfold3.core.data.pipelines.featurization.template_direct import (
+    featurize_direct_template,
+    load_template_manifest,
+)
 from openfold3.core.data.pipelines.sample_processing.conformer import (
     get_reference_conformer_data_of3,
 )
@@ -279,6 +283,76 @@ class BaseOF3Dataset(SingleDataset, ABC):
     @log_runtime_memory(runtime_dict_key="runtime-create-template-features")
     def create_template_features(self, pdb_id: str, atom_array: AtomArray) -> dict:
         """Creates the template features."""
+
+        # Direct-template override, mirroring the inference-side hook in
+        # single_datasets/inference.py. When a manifest is configured and names this
+        # structure, its template features come from explicit coordinates instead of from
+        # the template search/cache pipeline.
+        #
+        # Why training needs this and not just D3 (threading an atom-level MCS map through
+        # preprocessing and the cache format): PDBChainData.template_ids is documented as
+        # "only set for proteins" and is None for every ligand chain, so the cache has no
+        # place to put a ligand template at all. Changing that reaches into the preprocessor,
+        # the cache writer, the cache reader and the residue-keyed alignment map -- the
+        # largest single piece of work in the project.
+        #
+        # A manifest moves all of that offline. MCS matching and the template-to-query
+        # residue alignment are computed once, by a script, and the result is a plain mapping
+        # of query (chain, res_id) and query (chain, atom_name) to template coordinates.
+        # Nothing in the preprocessing path has to learn about ligands. If the fine-tune
+        # shows the channel is learnable, D3 becomes a production-quality reimplementation of
+        # something already known to work; if it does not, D3 was never worth building.
+        #
+        # Template coordinates are read in the template structure's OWN frame, which is
+        # correct and not an oversight: every template term is internal to the template --
+        # the distogram is pairwise distances and the unit vectors are expressed in per-residue
+        # N/CA/C frames -- so all of it is invariant to a global rotation or translation of
+        # the template. What does matter is that protein and ligand coordinates come from the
+        # SAME template structure, since their cross-distances carry the pocket placement.
+        manifest_path = getattr(self.template, "direct_template_manifest", None)
+        if manifest_path is not None:
+            if getattr(self, "_direct_template_manifest", None) is None:
+                self._direct_template_manifest = load_template_manifest(manifest_path)
+                # Same failure mode as at inference, and worse here: a manifest whose keys do
+                # not match the cache's structure ids would leave every sample on the
+                # untemplated path, and the run would train to completion and measure the
+                # absence of the thing it was built to test. Checked once, loudly.
+                keys = set(self._direct_template_manifest)
+                ids = set(self.dataset_cache.structure_data)
+                matched = keys & ids
+                if not matched:
+                    raise ValueError(
+                        f"direct_template_manifest {manifest_path} matches none of the "
+                        f"{len(ids)} structures in the dataset cache. Manifest keys e.g. "
+                        f"{sorted(keys)[:3]}; cache ids e.g. {sorted(ids)[:3]}. Refusing to "
+                        "train, because every sample would silently fall through to the "
+                        "untemplated path and the run would measure nothing."
+                    )
+                if len(matched) < len(ids):
+                    logger.warning(
+                        "direct_template_manifest covers %d of %d cache structures; the "
+                        "remaining %d will train WITHOUT a direct template: %s",
+                        len(matched), len(ids), len(ids - keys),
+                        sorted(ids - keys)[:5],
+                    )
+            entry = self._direct_template_manifest.get(pdb_id)
+            if entry is not None:
+                return featurize_direct_template(
+                    atom_array=atom_array,
+                    manifest_entry=entry,
+                    n_templates=self.template.n_templates,
+                    n_tokens=self.n_tokens,
+                    # NOT strict, unlike the inference hook, and the difference is load-bearing.
+                    # Training crops: the atom array reaching here has already been through
+                    # token and chain cropping, so a manifest residue outside the crop window
+                    # is legitimately absent. Strict matching would raise on the first cropped
+                    # sample and the run would die in the data loader for no reason.
+                    #
+                    # At inference nothing crops, so an unmatched key there means the manifest
+                    # is wrong about the structure and must raise. Same function, opposite
+                    # correct behaviour -- hence the explicit argument rather than a default.
+                    strict=False,
+                )
 
         template_slice_collection = process_template_structures_of3(
             atom_array=atom_array,

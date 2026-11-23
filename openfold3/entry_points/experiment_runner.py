@@ -674,6 +674,23 @@ class TrainingExperimentRunner(ExperimentRunner):
         _loggers = []
         if self.use_wandb:
             _loggers.append(self.wandb.logger)
+        else:
+            # Without wandb this list was empty, so every self.log() call in the runner went
+            # nowhere: the losses appeared on the progress bar and were then lost. That makes a
+            # run with `wandb_config: null` unanalysable after the fact, and the progress bar
+            # only ever shows the scalar `loss` -- not the per-term breakdown, which is where a
+            # change confined to one part of the structure shows up.
+            #
+            # A CSVLogger costs nothing and writes metrics.csv next to the checkpoints. It
+            # matters here specifically because the ligand-template experiment is read out as a
+            # PAIRED comparison of two runs' loss curves: same data, same seed, same order,
+            # differing only in whether the template contains the ligand. That comparison needs
+            # the numbers on disk.
+            from pytorch_lightning.loggers import CSVLogger
+
+            _loggers.append(
+                CSVLogger(save_dir=str(self.log_dir), name="", version="metrics")
+            )
         return _loggers
 
     @cached_property

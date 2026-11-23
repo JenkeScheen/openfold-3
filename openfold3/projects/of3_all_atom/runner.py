@@ -121,6 +121,62 @@ class OpenFold3AllAtom(ModelRunner):
             ]
             self._freeze_model_params(exempt_submodule=exempt_submodule)
 
+        # Keep grads enabled for the template embedder only.
+        #
+        # The question this is built to answer is narrow: can the model learn to USE a ligand
+        # template? The pretrained weights demonstrably do not -- the template geometry
+        # reaches the pair representation and changes nothing in the output (three targets,
+        # p=0.17/0.32/0.083) -- while the parameters that would have to learn it are provably
+        # on a differentiable path (tests/core/model/feature_embedders/
+        # test_ligand_template_gradients.py). So the capability is absent, not unreachable.
+        #
+        # Training the whole model to test that costs more than it needs to, and buys a
+        # confound with it. A previous campaign measured that the fine-tune ITSELF costs about
+        # 4 percentage points relative to the base weights, which is the same order as the
+        # effect being looked for. Freezing the trunk removes that confound by construction
+        # rather than by measurement: the no-template and protein-template controls run
+        # through numerically identical trunk weights before and after, so any difference is
+        # attributable to the template embedder. It also makes catastrophic forgetting
+        # impossible and shrinks the step cost enough to fit the cluster's 12 h QOS ceiling
+        # comfortably.
+        #
+        # The risk, stated because it is real and not hypothetical: the frozen trunk has to
+        # already know how to read whatever pair update the template stack learns to emit.
+        # That is the usual adapter-tuning assumption and it can fail. If the template-only
+        # run cannot move the metric but a trunk-unfrozen run can, this flag was the reason --
+        # so the fallback is to additionally exempt the pairformer, not to conclude the
+        # channel is unlearnable.
+        if stage == "fit" and self.config.settings.get("train_template_only", False):
+            if self.config.settings.train_confidence_only:
+                raise ValueError(
+                    "train_template_only and train_confidence_only both set. They freeze "
+                    "disjoint parts of the model, so whichever ran second would silently "
+                    "undo the first and the run would train the wrong parameters."
+                )
+            self._freeze_model_params(
+                exempt_submodule=[self.model.template_embedder]
+            )
+            n_train = sum(
+                p.numel() for p in self.model.parameters() if p.requires_grad
+            )
+            n_total = sum(p.numel() for p in self.model.parameters())
+            n_templ = sum(p.numel() for p in self.model.template_embedder.parameters())
+            # Asserted, not logged and hoped for: if the exemption silently matched nothing
+            # the run would train zero parameters, the loss would be flat, and that is
+            # indistinguishable at a glance from "the channel cannot be learned" -- the exact
+            # conclusion this experiment exists to draw.
+            if n_train != n_templ or n_train == 0:
+                raise ValueError(
+                    f"train_template_only exempted {n_train} trainable parameters but the "
+                    f"template embedder has {n_templ}. The freeze did not match the intended "
+                    "submodule, so the run would train the wrong parameters."
+                )
+            logger.info(
+                "train_template_only: training %d of %d parameters (%.3f%%) -- "
+                "template embedder only, rest frozen",
+                n_train, n_total, 100 * n_train / n_total,
+            )
+
         # Initialize the gradient manager if doing per-sample grad clipping
         if self.per_sample_grad_clipping:
             self.grad_manager.setup(

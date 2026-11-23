@@ -47,6 +47,10 @@ from openfold3.core.data.pipelines.featurization.pocket_constraints import (
 from openfold3.core.data.pipelines.featurization.structure import (
     featurize_structure_of3,
 )
+from openfold3.core.data.pipelines.featurization.template_direct import (
+    featurize_direct_template,
+    load_template_manifest,
+)
 from openfold3.core.data.pipelines.featurization.template import (
     featurize_template_structures_of3,
 )
@@ -109,6 +113,9 @@ class InferenceDataset(Dataset):
 
         # Templates
         self.template_settings = dataset_config.template
+        # Loaded lazily on first use and cached, so the file is read once per worker rather
+        # than once per query.
+        self._direct_template_manifest = None
         self.template_preprocessor_settings = (
             dataset_config.template_preprocessor_settings
         )
@@ -255,6 +262,44 @@ class InferenceDataset(Dataset):
         self, query: Query, atom_array: AtomArray, n_tokens: int, *args, **kwargs
     ) -> dict:
         """Creates the template features."""
+
+        # Direct-template override. When a manifest is configured and names this query, its
+        # template features come from explicit coordinates rather than from the template
+        # search/cache pipeline. Queries the manifest does not name fall through untouched,
+        # so a manifest covering part of a run leaves the rest on the normal path.
+        manifest_path = getattr(self.template_settings, "direct_template_manifest", None)
+        if manifest_path is not None:
+            if self._direct_template_manifest is None:
+                self._direct_template_manifest = load_template_manifest(manifest_path)
+                # A manifest is keyed by query name. If those keys do not match the query set,
+                # every query falls through to the normal template path and the run silently
+                # measures no templating at all -- no error, just a result that looks like "the
+                # feature does nothing". Checked once, loudly, at load.
+                keys = set(self._direct_template_manifest)
+                names = set(self.query_cache)
+                matched = keys & names
+                if not matched:
+                    raise ValueError(
+                        f"direct_template_manifest {manifest_path} matches none of the "
+                        f"{len(names)} queries. Manifest keys e.g. {sorted(keys)[:3]}; "
+                        f"query names e.g. {sorted(names)[:3]}. Refusing to run, because "
+                        "every query would silently fall through to the untemplated path."
+                    )
+                if len(matched) < len(names):
+                    logger.warning(
+                        "direct_template_manifest covers %d of %d queries; the remaining %d "
+                        "will run WITHOUT a direct template: %s",
+                        len(matched), len(names), len(names - keys),
+                        sorted(names - keys)[:5],
+                    )
+            entry = self._direct_template_manifest.get(query.query_name)
+            if entry is not None:
+                return featurize_direct_template(
+                    atom_array=atom_array,
+                    manifest_entry=entry,
+                    n_templates=self.template_settings.n_templates,
+                    n_tokens=n_tokens,
+                )
 
         # Expand pre-chain template data
         assembly_data = {}

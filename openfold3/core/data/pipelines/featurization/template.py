@@ -35,6 +35,9 @@ def featurize_templates_dummy_of3(n_templ, n_token):
         "template_backbone_frame_mask": torch.ones((n_templ, n_token)).float(),
         "template_pseudo_beta_coords": torch.ones((n_templ, n_token, 3)).float(),
         "template_frame_atom_coords": torch.ones((n_templ, n_token, 3, 3)).float(),
+        # A single group covering every token: the dummy features are one notional
+        # template over the whole structure, so all pairs are legitimately related.
+        "template_group_id": torch.zeros((n_templ, n_token), dtype=torch.int32),
     }
 
 
@@ -105,5 +108,11 @@ def featurize_template_structures_of3(
     features["template_frame_atom_coords"] = torch.nan_to_num(
         torch.tensor(template_feature_precursor.frame_atom_coords, dtype=torch.float32),
         nan=0.0,
+    )
+
+    # Which template structure filled each (slot, token); -1 where none did. The
+    # embedder uses this to decide which token pairs share a coordinate frame.
+    features["template_group_id"] = torch.tensor(
+        template_feature_precursor.group_ids, dtype=torch.int32
     )
     return features

@@ -21,6 +21,7 @@ The main sections of the dataset configuration are:
 - Loss
 """
 
+from pathlib import Path
 from typing import Annotated
 
 from pydantic import BaseModel, BeforeValidator
@@ -125,6 +126,15 @@ class TemplateSettings(BaseModel):
     n_templates: int = 4
     take_top_k: bool = False
     min_n_tokens_per_chain: int = 5
+
+    # Path to a direct-template manifest, keyed by query name. When set, a query present in
+    # the manifest has its template features built from the manifest's coordinates instead of
+    # from the template search/cache pipeline; queries absent from it are unaffected.
+    #
+    # This exists to answer "can the model follow a template containing a ligand?" without
+    # first building ligand support through the whole residue-keyed preprocessing and caching
+    # path. It is an experiment harness, not the production route.
+    direct_template_manifest: Path | None = None
 
 
 class CropWeights(BaseModel):

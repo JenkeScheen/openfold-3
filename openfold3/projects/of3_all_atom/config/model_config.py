@@ -17,6 +17,7 @@
 import ml_collections as mlc
 import torch
 
+from openfold3.core.data.resources.residues import TEMPLATE_RESTYPE_N_CLASSES
 from openfold3.projects.of3_all_atom.config import (
     linear_init_config as lin_init,
 )
@@ -225,12 +226,22 @@ model_config = mlc.ConfigDict(
                 "linear_init_params": lin_init.templ_module_init,
                 "template_pair_embedder": {
                     "c_in": c_z,
-                    "c_aatype": 32,
+                    "c_aatype": TEMPLATE_RESTYPE_N_CLASSES,
                     "c_out": c_t,
                     "distogram": {
                         "min_bin": 3.25,
                         "max_bin": 50.75,
                         "n_bins": 39,
+                    },
+                    # Finer parallel distogram across the contact range: 1.0-13.0 A in 41 bins
+                    # = 0.30 A, against 1.25 A above (which has only 6 bins below 10 A). The
+                    # 1.0 A lower edge keeps intramolecular ligand distances, bonded pairs at
+                    # ~1.4 A included, inside a bin instead of falling off the bottom.
+                    # Zero-initialised: enabling it changes nothing until training uses it.
+                    "distogram_short": {
+                        "min_bin": 1.0,
+                        "max_bin": 13.0,
+                        "n_bins": 41,
                     },
                     "linear_init_params": lin_init.templ_pair_feat_emb_init,
                 },

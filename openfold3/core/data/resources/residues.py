@@ -96,6 +96,26 @@ STANDARD_NUCLEIC_ACID_RESIDUES = STANDARD_RNA_RESIDUES + STANDARD_DNA_RESIDUES
 STANDARD_RESIDUES_3 = STANDARD_PROTEIN_RESIDUES_3 + STANDARD_NUCLEIC_ACID_RESIDUES
 STANDARD_RESIDUES_WITH_GAP_3 = STANDARD_RESIDUES_3 + ["GAP"]
 
+# --- Template-only restype vocabulary ------------------------------------------------
+#
+# The 32 entries above are the *global* restype vocabulary. They feed the trunk's `restype`
+# feature and the pretrained weights that consume it, so this list must not grow: widening it
+# would change the width of `restype` everywhere and invalidate every checkpoint.
+#
+# Templates need one extra class that the global vocabulary has no room for. A ligand has no
+# residue type, and `get_with_unknown_3_to_idx` maps its CCD code to "UNK" (index 20) -- the
+# same index a modified *protein* residue gets. A templated ligand atom and an unknown amino
+# acid would therefore be indistinguishable to the template embedder, which is not a
+# distinction we can afford to lose: they carry completely different geometry (one has a
+# backbone frame, the other does not).
+#
+# So the template restype one-hot is sized independently, at `c_aatype`, with one appended
+# class for ligand atoms. Index 32 is zero for every protein/nucleic template, which is why
+# widening the embedder's two aatype linears with a zero-initialised column leaves a
+# protein-only forward pass numerically identical to the unmodified model.
+TEMPLATE_RESTYPE_LIGAND_INDEX = len(STANDARD_RESIDUES_WITH_GAP_3)
+TEMPLATE_RESTYPE_N_CLASSES = TEMPLATE_RESTYPE_LIGAND_INDEX + 1
+
 STANDARD_PROTEIN_RESIDUES_1 = [
     "A",
     "R",

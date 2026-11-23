@@ -40,11 +40,21 @@ class OF3TemplateFeaturePrecursor:
         frame_atom_coords (np.ndarray[float]):
             The coordinates of the N, CA, and C atoms in this order along dim -2. Has
             shape [n_templates, n_tokens, 3, 3].
+        group_ids (np.ndarray[int]):
+            Which template structure filled each (template slot, token), as an integer
+            that is unique per source structure. ``-1`` means the slot has no template at
+            this token. Has shape [n_templates, n_tokens].
+
+            This is what tells the model which token pairs share a coordinate frame. It
+            is needed because template slots are filled per chain: slot ``k`` holds one
+            chain's ``k``-th template *and* another chain's ``k``-th template, which are
+            generally different PDB entries. Pairs may only be related within one source.
     """
 
     res_names: np.ndarray[str]
     pseudo_beta_atom_coords: np.ndarray[float]
     frame_atom_coords: np.ndarray[float]
+    group_ids: np.ndarray[int]
 
 
 def create_template_feature_precursor_of3(
@@ -70,6 +80,13 @@ def create_template_feature_precursor_of3(
     res_names = np.full((n_templates, n_tokens), "GAP", dtype=np.dtype("U3"))
     pseudo_beta_atom_coords = np.full((n_templates, n_tokens, 3), np.nan, dtype=float)
     frame_atom_coords = np.full((n_templates, n_tokens, 3, 3), np.nan, dtype=float)
+    group_ids = np.full((n_templates, n_tokens), -1, dtype=np.int32)
+
+    # Every successful write gets its own group id, so tokens are only ever grouped with
+    # tokens from the same source structure in the same slot. Monotonic across the whole
+    # precursor: uniqueness within a slot is what the mask needs, and a global counter
+    # gives that for free without having to reason about per-slot bookkeeping.
+    next_group_id = 0
 
     # Iterate over chains then templates per chain
     for _, template_slices in template_slice_collection.template_slices.items():
@@ -84,12 +101,6 @@ def create_template_feature_precursor_of3(
                 template_residue_repeats = template_slice.template_residue_repeats
                 query_token_positions = template_slice.query_token_positions
                 residue_starts = struc.get_residue_starts(template_atom_array)
-
-                # Residue names and unmask corresponding tokens/template positions
-                res_names[template_idx, query_token_positions] = np.repeat(
-                    template_atom_array[residue_starts].res_name,
-                    template_residue_repeats,
-                )
 
                 # Pseudo beta atom coordinates
                 is_gly = template_atom_array.res_name == "GLY"
@@ -107,6 +118,17 @@ def create_template_feature_precursor_of3(
                         "Skipping template with non-canonical/missing C-beta atoms."
                     )
                     continue
+
+                # Every array is written only after all validity checks have passed.
+                # Previously `res_names` was written before this check, so a template
+                # dropped here left its residue names behind in the slot; the next
+                # template then overwrote only its own token positions, leaving stale
+                # restypes paired with zeroed coordinate masks. The restype terms are
+                # not masked in the embedder, so those stale names reached the model.
+                res_names[template_idx, query_token_positions] = np.repeat(
+                    template_atom_array[residue_starts].res_name,
+                    template_residue_repeats,
+                )
 
                 pseudo_beta_atom_coords[template_idx, query_token_positions, :] = (
                     np.repeat(
@@ -142,6 +164,9 @@ def create_template_feature_precursor_of3(
                     )
                 )
 
+                group_ids[template_idx, query_token_positions] = next_group_id
+                next_group_id += 1
+
                 template_idx += 1
             except Exception as e:
                 tb = traceback.format_exc()
@@ -158,4 +183,5 @@ def create_template_feature_precursor_of3(
         res_names=res_names,
         pseudo_beta_atom_coords=pseudo_beta_atom_coords,
         frame_atom_coords=frame_atom_coords,
+        group_ids=group_ids,
     )

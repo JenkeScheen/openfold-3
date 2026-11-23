@@ -24,7 +24,6 @@ import torch.nn.functional as F
 from ml_collections import ConfigDict
 
 import openfold3.core.config.default_linear_init_config as lin_init
-from openfold3.core.data.resources.residues import STANDARD_RESIDUES_WITH_GAP_3
 from openfold3.core.model.primitives import LayerNorm, Linear
 from openfold3.core.utils.all_atom_multimer import make_transform_from_reference
 from openfold3.core.utils.geometry.vector import Vec3Array
@@ -99,6 +98,7 @@ class TemplatePairEmbedderAllAtom(nn.Module):
         c_aatype: int,
         c_out: int,
         distogram: ConfigDict,
+        distogram_short: ConfigDict | None = None,
         linear_init_params: ConfigDict = lin_init.all_atom_templ_pair_feat_emb_init,
     ):
         """
@@ -114,6 +114,16 @@ class TemplatePairEmbedderAllAtom(nn.Module):
                     min_bin (float): Lower distogram bin edge (Angstrom).
                     max_bin (float): Upper distogram bin edge (Angstrom).
                     n_bins  (int):   Number of distogram bins.
+            distogram_short:
+                Optional finer distogram over short range only, same fields. A ligand atom has
+                no backbone frame, so the unit-vector channel is masked off for every pair
+                involving one and the distogram is the ligand template's entire bandwidth. The
+                default distogram is linspace(3.25, 50.75, 39) -- 1.25 A bins, only SIX below
+                10 A -- which caps how precisely a template can place a ligand however well the
+                model is trained. This adds a parallel ~0.3 A distogram across the contact
+                range, through its own zero-initialised linear, leaving the pretrained
+                `dgram_linear` and its 39 bins untouched (re-partitioning them would invalidate
+                the pretrained weights that consume them).
             linear_init_params:
                 Linear layer initialization
         """
@@ -124,6 +134,15 @@ class TemplatePairEmbedderAllAtom(nn.Module):
         self.dgram_linear = Linear(
             self.distogram.n_bins, c_out, **linear_init_params.linear_a
         )
+
+        # init="final" is weights=0, bias=0, so this channel contributes exactly nothing until
+        # training moves it -- which makes a model with it enabled numerically identical to one
+        # without, and lets any later behaviour change be attributed to the channel itself.
+        self.distogram_short = distogram_short
+        if distogram_short is not None:
+            self.dgram_short_linear = Linear(
+                distogram_short.n_bins, c_out, bias=False, init="final"
+            )
         self.aatype_linear_1 = Linear(c_aatype, c_out, **linear_init_params.linear_a)
         self.aatype_linear_2 = Linear(c_aatype, c_out, **linear_init_params.linear_a)
         self.pseudo_beta_mask_linear = Linear(1, c_out, **linear_init_params.linear_a)
@@ -135,6 +154,44 @@ class TemplatePairEmbedderAllAtom(nn.Module):
         self.layer_norm_z = LayerNorm(c_in)
         self.linear_z = Linear(c_in, c_out, **linear_init_params.linear_z)
 
+    @staticmethod
+    def _template_pair_mask(batch: dict):
+        """Which token pairs may exchange template geometry.
+
+        Returns a broadcastable boolean of shape ``[*, N_templ, N_token, N_token, 1]``.
+
+        Two tokens may only be related by a template feature when they were filled from
+        **the same template structure in the same template slot**, because only then do
+        their coordinates share a frame. ``template_group_id`` states exactly that: one
+        integer per (template slot, token), with ``-1`` meaning "this slot has no template
+        at this token".
+
+        This generalises the historical mask, which was ``asym_id[i] == asym_id[j]`` — i.e.
+        same chain. That was correct but needlessly strict: it also zeroed pairs between two
+        chains that a *single* multimer template legitimately covered, so a multimer template
+        could say nothing about how its chains sit relative to each other. Setting
+        ``template_group_id = asym_id`` broadcast over slots reproduces the old mask exactly.
+
+        Relaxing this to all-True instead (the "unmasking" approach) would be wrong here,
+        not merely loose: template slots are filled per chain, so slot ``k`` can hold chain
+        A's template from one PDB entry and chain B's from an unrelated one. Unmasking that
+        pair block feeds the model the relative geometry of two structures that were never
+        in the same frame.
+
+        When ``template_group_id`` is absent the legacy ``asym_id`` mask is used, so
+        model-only callers and tests that predate the feature keep working unchanged. The
+        data pipeline always emits it, so that fallback is not reached in production.
+        """
+        group_id = batch.get("template_group_id")
+        if group_id is None:
+            same_chain = batch["asym_id"][..., None] == batch["asym_id"][..., None, :]
+            return same_chain[..., None, :, :, None]
+
+        # [*, N_templ, N_token, N_token]
+        same_group = group_id[..., :, None] == group_id[..., None, :]
+        has_template = group_id[..., :, None] >= 0
+        return (same_group & has_template)[..., None]
+
     def _embed_feats(self, batch: dict):
         # DDP bf16-mixed (the default training framework) keeps fp32 weights and
         # autocast handles input casting automatically. DeepSpeed bf16 holds the
@@ -143,11 +200,8 @@ class TemplatePairEmbedderAllAtom(nn.Module):
         # linear layers.
         dtype = self.dgram_linear.weight.dtype
 
-        # [*, N_token, N_token]
-        multichain_pair_mask = (
-            batch["asym_id"][..., None] == batch["asym_id"][..., None, :]
-        )
-        multichain_pair_mask = multichain_pair_mask[..., None, :, :, None]
+        # [*, N_templ, N_token, N_token, 1], broadcastable over the feature axis
+        multichain_pair_mask = self._template_pair_mask(batch)
 
         # [*, N_templ, N_token, N_token]
         pseudo_beta_pair_mask = (
@@ -187,7 +241,11 @@ class TemplatePairEmbedderAllAtom(nn.Module):
         # N_token, num_classes] along the pair axes for the two restype linears.
         template_restype_onehot = F.one_hot(
             batch["template_restype"].long(),
-            num_classes=len(STANDARD_RESIDUES_WITH_GAP_3),
+            # Sized from the layer that consumes it, not from a global constant: the
+            # template vocabulary carries an extra ligand class the global one does not,
+            # and deriving the width here from `c_aatype` makes it impossible for the
+            # one-hot and the weight it multiplies to drift apart.
+            num_classes=self.aatype_linear_1.in_features,
         ).to(dtype)
         n_token = template_restype_onehot.shape[-2]
         template_restype_ti = template_restype_onehot[..., None, :].expand(
@@ -198,6 +256,16 @@ class TemplatePairEmbedderAllAtom(nn.Module):
         )
 
         a = self.dgram_linear(template_distogram.to(dtype))
+        if self.distogram_short is not None:
+            # Same coordinates and the same pair mask; only the binning differs.
+            short_dgram = dgram_from_positions(
+                batch["template_pseudo_beta_coords"].to(torch.float32),
+                min_bin=self.distogram_short.min_bin,
+                max_bin=self.distogram_short.max_bin,
+                num_bins=self.distogram_short.n_bins,
+            )
+            short_dgram = short_dgram * pseudo_beta_pair_mask
+            a = a + self.dgram_short_linear(short_dgram.to(dtype))
         a = a + self.pseudo_beta_mask_linear(pseudo_beta_pair_mask.to(dtype))
         a = a + self.aatype_linear_1(template_restype_ti)
         a = a + self.aatype_linear_2(template_restype_tj)
